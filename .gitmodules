@@ -1,4 +1,4 @@
 [submodule "external/panlib"]
 	path = external/panlib
-	url = https://github.com/adulbrich/panlib
+	url = https://github.com/radiantlab/panlib
 	branch = main
