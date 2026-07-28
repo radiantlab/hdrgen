@@ -1,4 +1,16 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.16)
+
+# --- settings that must precede project() -------------------------------------
+# project() probes the compiler and bakes in the target ABI, so anything that
+# decides *what machine we are building for* has to be set before it.
+
+# CMAKE_OSX_ARCHITECTURES is deliberately NOT set here, so it stays under the
+# caller's control and defaults to the host arch. Do not be tempted to force a
+# universal build: OpenJPH (pulled in by OpenEXR 3.4 for HTJ2K) resolves its SIMD
+# support once against the host, so the second slice of an "arm64;x86_64" tree
+# links against AVX symbols that were never compiled. Release CI builds each arch
+# in its own tree and lipo's the results together. See doc/WASM.md.
+
 project(hdrgen_tools VERSION 1.0 LANGUAGES C CXX)
 
 # Set C++ standard
@@ -7,9 +19,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 cmake_policy(SET CMP0079 NEW)
 cmake_policy(SET CMP0077 NEW)
+cmake_policy(SET CMP0091 NEW)   # honour CMAKE_MSVC_RUNTIME_LIBRARY
+
+# Static CRT on Windows so the binaries do not require the VC++ redistributable.
+# This must come *after* project(): MSVC is one of the variables project() sets,
+# so an if(MSVC) above it is silently always false. It only has to precede the
+# first add_library/add_executable, since it seeds the MSVC_RUNTIME_LIBRARY
+# property of each target as that target is created.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # Build type
-set(CMAKE_BUILD_TYPE Release)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
+endif()
 
 # Ensure all dependencies are built as static libraries
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libraries only")
@@ -18,6 +42,41 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libraries only")
 set(PANLIB_BUILD_SHARED OFF CACHE BOOL "Panlib static build")
 set(OPENEXR_BUILD_SHARED_LIBS OFF CACHE BOOL "OpenEXR static build")
 set(JPEG_TURBO_BUILD_SHARED OFF CACHE BOOL "libjpeg-turbo static build")
+
+# OpenEXR resolves libdeflate and OpenJPH with find_package() first, which on a
+# dev machine silently binds Homebrew's *shared* arm64 libdeflate into a build
+# that is supposed to be self-contained -- the exact "missing shared library on
+# every platform" failure the upstream release binaries have. Always build them
+# internally and statically.
+set(OPENEXR_FORCE_INTERNAL_DEFLATE ON CACHE BOOL "" FORCE)
+set(OPENEXR_FORCE_INTERNAL_OPENJPH ON CACHE BOOL "" FORCE)
+set(OPENEXR_FORCE_INTERNAL_IMATH ON CACHE BOOL "" FORCE)
+
+if(EMSCRIPTEN)
+    option(HDRGEN_WASM_MEMORY64
+           "Build for wasm64. UNTESTED -- see doc/WASM.md before relying on it." OFF)
+    option(HDRGEN_WASM_NODERAWFS
+           "Use the real filesystem via NODERAWFS (node only, keeps argv/paths native)" ON)
+
+    # OpenEXR is the only source of threads in the tree; disabling it keeps the
+    # build single-threaded, which avoids SharedArrayBuffer and therefore avoids
+    # requiring COOP/COEP headers from whatever hosts the wasm.
+    set(OPENEXR_ENABLE_THREADING OFF CACHE BOOL "" FORCE)
+    # OpenEXR and Imath throw; exceptions must be on at compile *and* link time.
+    add_compile_options(-fexceptions)
+    add_link_options(-fexceptions)
+
+    if(HDRGEN_WASM_MEMORY64)
+        # Memory64 changes the pointer ABI, so it has to apply to every object
+        # in the link -- OpenEXR, libtiff, rtrad and libjpeg included. Setting it
+        # per-target would produce a wasm32/wasm64 mismatch at link time. It goes
+        # in the flags variables (not add_compile_options) so that panlib forwards
+        # it into the libjpeg-turbo ExternalProject sub-build too.
+        string(APPEND CMAKE_C_FLAGS " -sMEMORY64=1")
+        string(APPEND CMAKE_CXX_FLAGS " -sMEMORY64=1")
+        add_link_options(-sMEMORY64=1)
+    endif()
+endif()
 
 add_subdirectory(external/panlib)
 
@@ -65,3 +124,46 @@ target_link_libraries(bitmapop PRIVATE pan)
 install(TARGETS bitmapop
     RUNTIME DESTINATION bin
 )
+
+# --- per-platform settings common to every tool -------------------------------
+set(HDRGEN_TOOLS hdrgen hdrcvt PQconvert expose2range warpimage bitmapop)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Without this the binaries carry a runtime dependency on the builder's
+    # libstdc++/libgcc, which is the usual reason a "standalone" Linux release
+    # fails to start on an older distro.
+    foreach(_tool ${HDRGEN_TOOLS})
+        target_link_options(${_tool} PRIVATE -static-libgcc -static-libstdc++)
+    endforeach()
+endif()
+
+if(EMSCRIPTEN)
+    foreach(_tool ${HDRGEN_TOOLS})
+        target_link_options(${_tool} PRIVATE
+            # The default 64 KB stack is far too small for panlib's recursive
+            # image ops; this is the usual cause of an unexplained early abort.
+            -sSTACK_SIZE=5MB
+            -sALLOW_MEMORY_GROWTH=1
+            # Propagate the process exit code instead of exiting 0 regardless.
+            -sEXIT_RUNTIME=1
+            -sINVOKE_RUN=1
+        )
+
+        if(NOT HDRGEN_WASM_MEMORY64)
+            # wasm32 hard ceiling. hdrgen's cache is out-of-core, so this is a
+            # budget to stay under, not a per-image limit -- but it is a real one.
+            target_link_options(${_tool} PRIVATE -sMAXIMUM_MEMORY=4GB)
+        endif()
+
+        if(HDRGEN_WASM_NODERAWFS)
+            # Same argv and same real file paths as the native binary, which is
+            # what makes native-vs-wasm output a direct A/B comparison.
+            target_link_options(${_tool} PRIVATE -sNODERAWFS=1 -sENVIRONMENT=node)
+        else()
+            target_link_options(${_tool} PRIVATE -sFORCE_FILESYSTEM=1
+                                                -sMODULARIZE=1 -sEXPORT_ES6=1)
+        endif()
+
+        set_target_properties(${_tool} PROPERTIES SUFFIX ".js")
+    endforeach()
+endif()

@@ -1,3 +1,26 @@
+> **Note — this fork fixes the release build and adds a WebAssembly target.**
+>
+> **Release fixes.** The tagged release workflow could not produce macOS binaries
+> at all (the universal link failed), and the binaries it did produce were not
+> self-contained. Fixed here: macOS is built per-architecture and `lipo`'d
+> together, OpenEXR's libdeflate/OpenJPH/Imath are always built internally instead
+> of picking up a system copy, Windows links the static CRT, and Linux links
+> libstdc++ statically. CI now fails the build if any binary is not self-contained.
+>
+> **WebAssembly.** `hdrgen` builds under Emscripten and runs on node:
+> ```sh
+> emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release
+> cmake --build build-wasm --target hdrgen
+> node build-wasm/hdrgen.js -m 1000 img*.jpg -o out.hdr -r resp.rsp
+> ```
+> It takes the same arguments and real file paths as the native binary. Memory and
+> threading both clear wasm32 comfortably; JPEG decoding differs slightly from
+> native unless built with `-DPANLIB_JPEG_REPRODUCIBLE_DCT=ON`.
+> **See [`doc/WASM.md`](doc/WASM.md) for the full measurements.**
+>
+> Requires the panlib cross-compilation fixes, so `external/panlib` points at
+> [adulbrich/panlib](https://github.com/adulbrich/panlib) until they are upstreamed.
+
 # hdrgen repository
 Although this repository builds only a few tools, the panlib library that underpins
 these tools is extensive.  Its main focus is on high dynamic-range (HDR) image manipulation,

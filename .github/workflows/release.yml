@@ -6,78 +6,221 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  TOOLS: hdrgen hdrcvt expose2range PQconvert bitmapop warpimage
+
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          # 22.04 sets the glibc floor (2.35). ubuntu-latest is 24.04 / glibc
+          # 2.39, which silently drops support for older distros.
+          - { name: linux-x86_64,   runner: ubuntu-22.04 }
+          - { name: windows-x86_64, runner: windows-latest }
+          - { name: macos-universal, runner: macos-latest }
 
     steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-    - name: Create Build Directory
-      run: cmake -E make_directory ${{github.workspace}}/build
+      - name: Configure and build (Linux / Windows)
+        if: matrix.name != 'macos-universal'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j 4
 
-    - name: Configure CMake macos
-      if: matrix.os == 'macos-latest'
-      working-directory: ${{github.workspace}}/build
-      run: |
-          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"
+      # OpenJPH (pulled in by OpenEXR 3.4 for HTJ2K) resolves its SIMD support
+      # once against the host, so a single -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+      # tree links the second slice against AVX symbols that were never compiled.
+      # Build each arch in its own tree and lipo them together instead.
+      - name: Configure and build (macOS, per-arch)
+        if: matrix.name == 'macos-universal'
+        run: |
+          for arch in arm64 x86_64; do
+            cmake -S . -B "build-$arch" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="$arch" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+            cmake --build "build-$arch" -j 4
+          done
 
-    - name: Configure CMake macos
-      if: matrix.os != 'macos-latest'
-      working-directory: ${{github.workspace}}/build
-      run: |
-          cmake .. -DCMAKE_BUILD_TYPE=Release
+      - name: Stage artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          case "${{ matrix.name }}" in
+            windows-x86_64)
+              for t in $TOOLS; do cp "build/Release/$t.exe" staging/; done
+              ;;
+            linux-x86_64)
+              for t in $TOOLS; do cp "build/$t" staging/; strip "staging/$t"; done
+              ;;
+            macos-universal)
+              for t in $TOOLS; do
+                lipo -create "build-arm64/$t" "build-x86_64/$t" -output "staging/$t"
+                strip -x "staging/$t"
+                lipo -info "staging/$t"
+              done
+              ;;
+          esac
 
-    - name: Build
-      working-directory: ${{github.workspace}}/build
-      run: cmake --build . --config Release
+      # A release that needs a library the user does not have is the failure
+      # mode this project has shipped before. Fail the build, not the user.
+      - name: Verify the binaries are self-contained
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd staging
+          case "${{ matrix.name }}" in
+            linux-x86_64)
+              for t in $TOOLS; do
+                echo "== $t"; ldd "$t" || true
+                if ldd "$t" | grep -Eiq 'deflate|jpeg|tiff|Imath|OpenEXR|stdc\+\+'; then
+                  echo "ERROR: $t has a dynamic dependency that must be static"; exit 1
+                fi
+              done
+              ;;
+            macos-universal)
+              for t in $TOOLS; do
+                echo "== $t"; otool -L "$t"
+                if otool -L "$t" | grep -Eiq 'homebrew|/usr/local/|deflate|jpeg|tiff|Imath|OpenEXR'; then
+                  echo "ERROR: $t links a non-system library"; exit 1
+                fi
+              done
+              ;;
+            windows-x86_64)
+              # Static CRT means no VCRUNTIME/MSVCP import at all. dumpbin lives
+              # in the MSVC toolchain rather than on PATH, so find it via vswhere
+              # (fixed location on every Windows runner). Note the doubled slash:
+              # Git Bash would otherwise mangle /dependents into a path.
+              VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+              DUMPBIN=$("$VSWHERE" -latest -products '*' -find '**/Hostx64/x64/dumpbin.exe' | head -1)
+              if [ -z "$DUMPBIN" ]; then
+                echo "ERROR: could not locate dumpbin; cannot verify CRT linkage"; exit 1
+              fi
+              echo "using $DUMPBIN"
+              for t in $TOOLS; do
+                echo "== $t.exe"
+                "$DUMPBIN" //dependents "$t.exe"
+                if "$DUMPBIN" //dependents "$t.exe" | grep -Eiq '(VCRUNTIME|MSVCP)[0-9]+\.dll'; then
+                  echo "ERROR: $t.exe needs the VC++ redistributable"; exit 1
+                fi
+              done
+              ;;
+          esac
 
-    - name: Prepare artifacts
-      shell: bash
-      working-directory: ${{github.workspace}}/build
-      run: |
-        mkdir artifacts
-        if [ "${{ matrix.os }}" == "windows-latest" ]; then
-          cp Release/*.exe artifacts/
-        else
-          cp hdrgen hdrcvt expose2range PQconvert bitmapop warpimage artifacts/
-        fi
-        if [ "${{ matrix.os }}" == "macos-latest" ]; then
-          sudo pkgbuild --identifier hdrgen.pkg --root "." --install-location "/usr/local/bin" hdrgen_darwin.pkg
-          sudo cp -r hdrgen_darwin.pkg artifacts/
-        fi
+      # Runs the binary and asserts on what it says. `./hdrgen || true` would
+      # only prove the file is executable.
+      - name: Smoke test
+        shell: bash
+        run: |
+          cd staging
+          if [ "${{ matrix.name }}" = "windows-x86_64" ]; then out=$(./hdrgen.exe 2>&1 || true)
+          else out=$(./hdrgen 2>&1 || true); fi
+          echo "$out"
+          echo "$out" | grep -q "No -o output specified" || {
+            echo "ERROR: hdrgen did not produce its expected usage error"; exit 1; }
 
+      - name: Build macOS installer package
+        if: matrix.name == 'macos-universal'
+        run: |
+          mkdir -p dist
+          pkgbuild --identifier org.radiance.hdrgen \
+                   --version "${GITHUB_REF_NAME#v}" \
+                   --root staging \
+                   --install-location /usr/local/bin \
+                   dist/hdrgen-macos-universal.pkg
 
-    - name: Upload artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: ${{ matrix.os }}-binaries
-        path: build/artifacts/*
+      # Package per platform rather than shipping bare binaries. Release assets
+      # are addressed by basename alone, so an unpackaged linux `hdrgen` and a
+      # macOS `hdrgen` collide and one silently replaces the other. Archives
+      # also preserve the executable bit, which release assets do not carry.
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ matrix.name }}" = "windows-x86_64" ]; then
+            (cd staging && 7z a -tzip "../dist/hdrgen-${{ matrix.name }}.zip" ./*)
+          else
+            tar czf "dist/hdrgen-${{ matrix.name }}.tar.gz" -C staging .
+          fi
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  wasm:
+    name: wasm32
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Pinned to the version this build was actually validated against.
+      - uses: mymindstorm/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021 # v14
+        with:
+          version: 6.0.4
+          actions-cache-folder: emsdk-cache
+
+      - name: Configure and build
+        run: |
+          emcmake cmake -S . -B build-wasm \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHDRGEN_WASM_NODERAWFS=ON
+          cmake --build build-wasm -j 4 --target hdrgen
+
+      # NODERAWFS keeps argv and real file paths identical to the native binary,
+      # so this asserts on exactly the same output the native smoke test does.
+      - name: Smoke test under node
+        run: |
+          out=$(node build-wasm/hdrgen.js 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "No -o output specified" || {
+            echo "ERROR: wasm hdrgen did not match the native usage error"; exit 1; }
+
+      - name: Package
+        run: |
+          mkdir -p staging dist
+          cp build-wasm/hdrgen.js build-wasm/hdrgen.wasm staging/
+          tar czf dist/hdrgen-wasm32.tar.gz -C staging .
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm32
+          path: dist/*
+          if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build, wasm]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
 
     steps:
-    - name: Download all artifacts
-      uses: actions/download-artifact@v3
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
 
-    - name: Create Release
-      id: create_release
-      uses: softprops/action-gh-release@v1
-      with:
-        files: |
-          windows-latest-binaries/*
-          ubuntu-latest-binaries/*
-          macos-latest-binaries/*
-        draft: false
-        prerelease: false
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*/*
+          draft: false
+          prerelease: false
