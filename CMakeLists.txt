@@ -145,8 +145,10 @@ if(EMSCRIPTEN)
             -sSTACK_SIZE=5MB
             -sALLOW_MEMORY_GROWTH=1
             # Propagate the process exit code instead of exiting 0 regardless.
+            # Verified in radiantlab/Radiance not to cost filesystem access:
+            # FS stays usable after callMain returns, and callMain still
+            # reports a nonzero exit code, so both properties are available.
             -sEXIT_RUNTIME=1
-            -sINVOKE_RUN=1
         )
 
         if(NOT HDRGEN_WASM_MEMORY64)
@@ -158,10 +160,32 @@ if(EMSCRIPTEN)
         if(HDRGEN_WASM_NODERAWFS)
             # Same argv and same real file paths as the native binary, which is
             # what makes native-vs-wasm output a direct A/B comparison.
-            target_link_options(${_tool} PRIVATE -sNODERAWFS=1 -sENVIRONMENT=node)
+            # INVOKE_RUN is fine here: argv already names real paths, so there
+            # is nothing for JS to stage before main() runs.
+            target_link_options(${_tool} PRIVATE
+                -sNODERAWFS=1 -sENVIRONMENT=node -sINVOKE_RUN=1)
         else()
-            target_link_options(${_tool} PRIVATE -sFORCE_FILESYSTEM=1
-                                                -sMODULARIZE=1 -sEXPORT_ES6=1)
+            # Browser build. Three things this previously got wrong, all of
+            # which made it non-functional rather than merely untested:
+            #
+            #  - INVOKE_RUN must be 0. With it on, main() runs at instantiation,
+            #    before JS has any chance to write inputs into the filesystem.
+            #    Call Module.callMain(args) explicitly once inputs are staged.
+            #  - FS and callMain must be exported, or FORCE_FILESYSTEM compiles
+            #    a filesystem in that JS cannot reach.
+            #  - ENVIRONMENT must name the browser targets.
+            #
+            # HEAPU8 is exported so callers can read the wasm linear memory
+            # size. With ALLOW_MEMORY_GROWTH the heap only grows, so
+            # HEAPU8.length after a run is that run's high-water mark -- which
+            # is the only practical way to measure against the wasm32 ceiling,
+            # since callMain blocks its thread and cannot be polled.
+            target_link_options(${_tool} PRIVATE
+                -sFORCE_FILESYSTEM=1
+                -sMODULARIZE=1 -sEXPORT_ES6=1
+                -sENVIRONMENT=web,worker
+                -sINVOKE_RUN=0
+                "-sEXPORTED_RUNTIME_METHODS=['FS','callMain','HEAPU8']")
         endif()
 
         set_target_properties(${_tool} PROPERTIES SUFFIX ".js")
