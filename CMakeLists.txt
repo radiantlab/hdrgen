@@ -62,6 +62,24 @@ if(EMSCRIPTEN)
     # build single-threaded, which avoids SharedArrayBuffer and therefore avoids
     # requiring COOP/COEP headers from whatever hosts the wasm.
     set(OPENEXR_ENABLE_THREADING OFF CACHE BOOL "" FORCE)
+
+    # Use the integer JPEG IDCT, so decoding is bit-identical everywhere this
+    # runs. panlib substitutes its own floating point IDCT by default
+    # (readjpeg.cpp sets JDCT_FLOAT), and a float IDCT's output depends on the
+    # compiler's code generation -- which is why doc/WASM.md measured an
+    # unbiased ~1.7% spread between native and wasm on the JPEG path, while the
+    # TIFF path, which has no IDCT at all, was exact to 1e-8.
+    #
+    # Off upstream because it stops matching historical native output. That
+    # cost does not apply here: radiantlab/HDRICalibrationTool#233 removes the
+    # native pipeline entirely, and for a tool whose numbers feed photometric
+    # research, every user getting the same answer on every browser and CPU is
+    # worth more than agreeing with a binary that will no longer exist.
+    #
+    # Note this alone does not make wasm match an existing *native* build --
+    # that build would need the same flag. It makes wasm agree with itself
+    # everywhere, which is the property that outlives the cutover.
+    set(PANLIB_JPEG_REPRODUCIBLE_DCT ON CACHE BOOL "" FORCE)
     # OpenEXR and Imath throw; exceptions must be on at compile *and* link time.
     add_compile_options(-fexceptions)
     add_link_options(-fexceptions)
